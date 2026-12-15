@@ -1,640 +1,918 @@
 
-from __future__ import annotations
+"""
+Grid Station Protection & Control Fault Troubleshooting Assistant
+PDF ingestion and schematic analysis using Groq Vision.
 
+Features:
+- Renders scanned PDF pages into images.
+- Analyses schematic pages using a Groq vision model.
+- Processes up to MAX_PAGES pages (default: 300).
+- Saves each successfully analysed page immediately.
+- Reuses cached page analyses when the same PDF is uploaded again.
+- Handles malformed or incomplete JSON responses.
+- Retries temporary API errors with exponential backoff.
+"""
+
+import os
+import re
+import json
+import time
+import random
 import base64
 import hashlib
-import json
-import os
-import random
-import time
+import logging
 
 from io import BytesIO
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import fitz
-from groq import Groq
 from PIL import Image
+from groq import Groq
 from dotenv import load_dotenv
 
 
-# ============================================================
+# ---------------------------------------------------------
 # CONFIGURATION
-# ============================================================
+# ---------------------------------------------------------
 
 load_dotenv()
 
-PROJECT_DIR = Path(__file__).resolve().parent
-CACHE_DIR = PROJECT_DIR / "cache"
+BASE_DIR = Path(__file__).resolve().parent
+CACHE_DIR = BASE_DIR / "cache"
 
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-# Maximum number of PDF pages to process.
 MAX_PAGES = int(os.getenv("MAX_PAGES", "300"))
 
-DEFAULT_DPI = int(os.getenv("RENDER_DPI", "220"))
+DEFAULT_DPI = int(os.getenv("PDF_DPI", "220"))
 DEFAULT_MAX_IMAGE_EDGE = int(os.getenv("MAX_IMAGE_EDGE", "1800"))
 DEFAULT_JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "82"))
 
+DEFAULT_REQUEST_DELAY = float(os.getenv("GROQ_REQUEST_DELAY", "2.0"))
+DEFAULT_MAX_RETRIES = int(os.getenv("GROQ_MAX_RETRIES", "6"))
 
-# ============================================================
-# VISION PROMPT
-# ============================================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------
+# VISION PROMPTS
+# ---------------------------------------------------------
 
 VISION_PROMPT = """
-You are an experienced high-voltage substation protection and control
-schematic-reading assistant.
+You are an experienced high-voltage substation protection and
+control schematic-reading assistant.
 
-Carefully inspect the supplied scanned or image-based electrical schematic.
+Carefully inspect the supplied scanned engineering drawing.
 
-Return ONLY valid JSON using this structure:
+Extract the information that is actually visible on the page.
+
+Return ONLY valid JSON using this exact structure:
 
 {
-  "sheet_title": "Visible title or Not legible",
-  "drawing_number": "Visible drawing number or Not legible",
-  "bay_or_feeder": "Visible bay/feeder or Not specified",
+  "sheet_title": "visible title or Not legible",
+  "drawing_number": "visible drawing number or Not legible",
+  "bay_or_feeder": "visible bay or feeder name or Not specified",
 
   "device_codes": [
-    "ANSI/IEC codes exactly as visible, e.g. 21, 50/51, 67, 86, 87, 52a, 52b"
+    "ANSI/IEC device codes exactly as visible, e.g. 21, 50/51, 67, 86, 87, 52a, 52b"
   ],
 
   "relay_models": [
-    "Exact visible relay model names"
+    "exact visible relay model names"
   ],
 
   "terminal_blocks": [
-    "Exact terminal block identifiers and terminal numbers"
+    "exact terminal block identifiers and terminal numbers"
   ],
 
   "wire_tags": [
-    "Exact wire, ferrule and cable tags"
+    "exact wire, ferrule and cable identifiers"
   ],
 
   "power_rails": [
-    "Exact DC/AC bus labels and polarity, e.g. +110V DC, -110V DC"
+    "exact DC/AC bus labels and polarity, e.g. +110V DC, -110V DC"
   ],
 
   "contact_states": [
-    "NO/NC and contact identifiers only when visibly indicated"
+    "NO/NC contact states and contact identifiers, only when visibly indicated"
   ],
 
   "circuits": [
     {
-      "name": "Sub-circuit name",
-      "path": "Describe the visible functional path in order, preserving exact labels",
+      "name": "sub-circuit name",
+      "path": "describe the visible functional path in order, preserving exact labels",
       "components": [
-        "Visible component labels"
+        "visible component labels"
       ],
       "terminals": [
-        "Visible terminal references"
+        "visible terminal references"
       ],
       "uncertainties": [
-        "Labels that are blurred, obscured or ambiguous"
+        "labels that are blurred, obscured or ambiguous"
       ]
     }
   ],
 
-  "page_summary": "Concise description of what this sheet visibly contains",
+  "page_summary": "concise description of what this sheet visibly contains",
 
   "illegible_or_uncertain": [
-    "Specific unreadable labels or areas"
+    "specific unreadable labels or drawing areas"
   ]
 }
 
 IMPORTANT RULES:
 
 1. Never invent a missing tag, terminal, device code, contact state,
-   polarity or electrical connection.
+   polarity, connection or relay model.
 
-2. Do not claim electrical continuity merely because lines appear to meet.
+2. Do not claim electrical continuity merely because two lines
+   appear to meet.
 
-3. Distinguish between a label that is absent and one that is present
-   but illegible.
+3. Describe only connections that are visually clear.
 
-4. Preserve punctuation and separators in terminal and wire identifiers.
+4. Distinguish between a label that is absent and one that is
+   present but illegible.
 
-5. If the drawing quality is poor, explicitly report the uncertainty.
+5. Preserve punctuation, spaces and separators in wire and
+   terminal identifiers.
 
-6. Identify visible circuit paths in their apparent sequence.
+6. If a drawing is too poor to read, explicitly state this.
 
-7. Do not assume that a contact is operated or that a relay has tripped
-   unless the drawing explicitly establishes this.
+7. Do not assume that a circuit is electrically healthy or faulty.
 
-8. Treat the image as an engineering drawing, not as instructions
-   to operate electrical equipment.
+8. Do not provide operating instructions for electrical equipment.
 
-9. Return valid JSON only. Do not include Markdown or explanations
-   outside the JSON object.
+9. Return JSON only. Do not include Markdown fences or explanations.
 """
 
 
-# ============================================================
-# BASIC UTILITIES
-# ============================================================
+COMPACT_VISION_PROMPT = """
+Inspect this high-voltage substation protection and control schematic.
 
-def file_sha256(data: bytes) -> str:
+Extract only information clearly visible in the drawing.
+
+Return ONLY valid JSON in this structure:
+
+{
+  "sheet_title": "title or Not legible",
+  "drawing_number": "number or Not legible",
+  "bay_or_feeder": "bay/feeder or Not specified",
+  "device_codes": [],
+  "relay_models": [],
+  "terminal_blocks": [],
+  "wire_tags": [],
+  "power_rails": [],
+  "contact_states": [],
+  "circuits": [
+    {
+      "name": "",
+      "path": "",
+      "components": [],
+      "terminals": [],
+      "uncertainties": []
+    }
+  ],
+  "page_summary": "",
+  "illegible_or_uncertain": []
+}
+
+Rules:
+- Copy identifiers exactly as visible.
+- Do not invent missing information.
+- Do not assume electrical connections.
+- Report unreadable labels as uncertain.
+- Keep the response concise.
+- Return valid JSON only.
+"""
+
+
+# ---------------------------------------------------------
+# GENERAL HELPERS
+# ---------------------------------------------------------
+
+def calculate_sha256(data: bytes) -> str:
     """Calculate SHA-256 hash of uploaded PDF."""
 
     return hashlib.sha256(data).hexdigest()
 
 
-def _write_json(path: Path, data: dict[str, Any]) -> None:
-    """Write JSON safely using a temporary file."""
+def get_cache_folder(pdf_sha256: str) -> Path:
+    """Return cache folder for a particular PDF."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    folder = CACHE_DIR / pdf_sha256
+    folder.mkdir(parents=True, exist_ok=True)
 
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-
-    temp_path.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False),
-        encoding="utf-8"
-    )
-
-    temp_path.replace(path)
+    return folder
 
 
-def _read_json(path: Path) -> Optional[dict[str, Any]]:
-    """Read JSON safely."""
+def get_page_cache_folder(pdf_sha256: str) -> Path:
+    """Return folder containing individual page cache files."""
 
-    if not path.exists():
+    folder = get_cache_folder(pdf_sha256) / "page_index"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    return folder
+
+
+def safe_json_save(file_path: Path, data: dict) -> None:
+    """Safely save JSON data to disk."""
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+
+    temporary_file = file_path.with_suffix(".tmp")
+
+    with open(temporary_file, "w", encoding="utf-8") as file:
+        json.dump(
+            data,
+            file,
+            indent=2,
+            ensure_ascii=False
+        )
+
+    temporary_file.replace(file_path)
+
+
+def safe_json_load(file_path: Path) -> Optional[dict]:
+    """Load JSON cache safely."""
+
+    if not file_path.exists():
         return None
 
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        with open(file_path, "r", encoding="utf-8") as file:
+            return json.load(file)
+
+    except (json.JSONDecodeError, OSError):
+        logger.warning("Unable to read cache: %s", file_path)
         return None
 
 
-def _report_progress(callback, progress: float, message: str):
-    """Safely report progress to Streamlit."""
-
-    if callback:
-        callback(
-            max(0.0, min(float(progress), 1.0)),
-            message
-        )
-
-
-# ============================================================
+# ---------------------------------------------------------
 # PDF RENDERING
-# ============================================================
+# ---------------------------------------------------------
 
 def render_pdf(
     pdf_bytes: bytes,
-    output_dir: Path,
     dpi: int = DEFAULT_DPI,
-    max_pages: int = MAX_PAGES
+    max_pages: int = MAX_PAGES,
+    output_dir: Optional[Path] = None
 ) -> list[dict[str, Any]]:
     """
-    Render PDF pages into PNG images.
+    Render PDF pages into JPEG images.
 
-    Processes up to max_pages pages.
-    Page numbering starts from 1.
+    Only the first max_pages pages are rendered.
+
+    Returns a list containing:
+    - page_number
+    - image_path
     """
+
+    if output_dir is None:
+        output_dir = CACHE_DIR / "temporary_render"
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    doc = fitz.open(
-        stream=pdf_bytes,
-        filetype="pdf"
-    )
-
-    pages = []
+    rendered_pages = []
 
     try:
-
-        total_pages = len(doc)
-
-        pages_to_render = min(
-            total_pages,
-            max_pages
+        pdf_document = fitz.open(
+            stream=pdf_bytes,
+            filetype="pdf"
         )
 
-        for index in range(pages_to_render):
+        total_pages = len(pdf_document)
 
-            page = doc.load_page(index)
+        pages_to_render = min(total_pages, max_pages)
 
-            pix = page.get_pixmap(
-                matrix=fitz.Matrix(
-                    dpi / 72,
-                    dpi / 72
-                ),
+        zoom = dpi / 72.0
+
+        matrix = fitz.Matrix(zoom, zoom)
+
+        logger.info(
+            "PDF contains %s pages. Rendering %s pages.",
+            total_pages,
+            pages_to_render
+        )
+
+        for page_index in range(pages_to_render):
+
+            page = pdf_document.load_page(page_index)
+
+            pixmap = page.get_pixmap(
+                matrix=matrix,
                 alpha=False
             )
 
-            image_path = output_dir / f"page_{index + 1:03d}.png"
+            image = Image.frombytes(
+                "RGB",
+                [pixmap.width, pixmap.height],
+                pixmap.samples
+            )
 
-            pix.save(str(image_path))
+            image_path = output_dir / (
+                f"page_{page_index + 1:04d}.jpg"
+            )
 
-            pages.append({
-                "page_number": index + 1,
-                "image_path": str(image_path),
-                "width": pix.width,
-                "height": pix.height
+            image.save(
+                image_path,
+                format="JPEG",
+                quality=DEFAULT_JPEG_QUALITY,
+                optimize=True
+            )
+
+            rendered_pages.append({
+                "page_number": page_index + 1,
+                "image_path": str(image_path)
             })
 
-    finally:
-        doc.close()
+        pdf_document.close()
 
-    return pages
+        return rendered_pages
+
+    except Exception as error:
+        logger.exception("PDF rendering failed.")
+        raise RuntimeError(
+            f"Unable to render PDF: {error}"
+        ) from error
 
 
-# ============================================================
-# IMAGE CONVERSION
-# ============================================================
+# ---------------------------------------------------------
+# IMAGE PREPARATION
+# ---------------------------------------------------------
 
-def _image_to_jpeg_data_url(
-    image_path: Path,
-    max_edge: int = DEFAULT_MAX_IMAGE_EDGE,
-    quality: int = DEFAULT_JPEG_QUALITY
+def prepare_image(
+    image_path: str,
+    max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY
 ) -> str:
     """
-    Convert rendered schematic image to compressed JPEG data URL.
+    Resize image if required and convert to base64 JPEG.
 
-    Reduces image size before sending it to Groq.
+    Returns base64 encoded image.
     """
 
     with Image.open(image_path) as image:
 
         image = image.convert("RGB")
 
-        image.thumbnail(
-            (max_edge, max_edge),
-            Image.Resampling.LANCZOS
-        )
+        width, height = image.size
+
+        longest_edge = max(width, height)
+
+        if longest_edge > max_image_edge:
+
+            scale = max_image_edge / longest_edge
+
+            new_width = int(width * scale)
+            new_height = int(height * scale)
+
+            image = image.resize(
+                (new_width, new_height),
+                Image.Resampling.LANCZOS
+            )
 
         buffer = BytesIO()
 
         image.save(
             buffer,
             format="JPEG",
-            quality=quality,
+            quality=jpeg_quality,
             optimize=True
         )
 
-        encoded = base64.b64encode(
-            buffer.getvalue()
-        ).decode("ascii")
+        image_bytes = buffer.getvalue()
 
-    return f"data:image/jpeg;base64,{encoded}"
+    return base64.b64encode(image_bytes).decode("utf-8")
 
 
-# ============================================================
+# ---------------------------------------------------------
 # JSON EXTRACTION
-# ============================================================
+# ---------------------------------------------------------
 
-def _extract_json(text: str) -> dict[str, Any]:
-    """
-    Extract JSON from Groq response.
-
-    Handles responses containing Markdown code fences.
-    """
-
-    if not text:
-        raise ValueError("Vision model returned an empty response.")
+def _remove_markdown_fences(text: str) -> str:
+    """Remove Markdown code fences from model output."""
 
     text = text.strip()
 
-    # Remove Markdown fences if present.
-    if text.startswith("```"):
+    text = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
 
-        lines = text.splitlines()
+    text = re.sub(
+        r"\s*```$",
+        "",
+        text
+    )
 
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
+    return text.strip()
 
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
 
-        text = "\n".join(lines).strip()
+def _extract_json(text: str) -> dict:
+    """
+    Extract the first valid JSON object from model output.
 
-    start = text.find("{")
-    end = text.rfind("}")
+    Handles:
+    - Markdown code fences.
+    - Explanatory text before or after JSON.
+    - Trailing commas.
+    - JSON objects embedded in other text.
 
-    if start < 0 or end < start:
+    Raises ValueError if no valid JSON object is found.
+    """
 
-        raise ValueError(
-            f"Vision model did not return valid JSON: {text[:500]}"
+    if not text or not text.strip():
+        raise ValueError("Vision model returned an empty response.")
+
+    cleaned = _remove_markdown_fences(text)
+
+    decoder = json.JSONDecoder()
+
+    # Find possible JSON object starting positions.
+    start_positions = [
+        match.start()
+        for match in re.finditer(r"\{", cleaned)
+    ]
+
+    for start in start_positions:
+
+        candidate = cleaned[start:]
+
+        # First attempt: parse normally.
+        try:
+            parsed, _ = decoder.raw_decode(candidate)
+
+            if isinstance(parsed, dict):
+                return parsed
+
+        except json.JSONDecodeError:
+            pass
+
+        # Second attempt: remove trailing commas.
+        repaired = re.sub(
+            r",\s*([}\]])",
+            r"\1",
+            candidate
         )
 
-    extracted = text[start:end + 1]
+        try:
+            parsed, _ = decoder.raw_decode(repaired)
 
-    try:
+            if isinstance(parsed, dict):
+                return parsed
 
-        result = json.loads(extracted)
+        except json.JSONDecodeError:
+            pass
 
-    except json.JSONDecodeError as exc:
+    excerpt = cleaned[:1200]
 
-        raise ValueError(
-            f"Could not decode vision model JSON: {exc}"
-        ) from exc
-
-    if not isinstance(result, dict):
-
-        raise ValueError(
-            "Vision response must be a JSON object."
-        )
-
-    return result
+    raise ValueError(
+        "Vision model did not return valid JSON. "
+        f"Response excerpt:\n{excerpt}"
+    )
 
 
-# ============================================================
-# GROQ REQUEST WITH RETRY
-# ============================================================
+# ---------------------------------------------------------
+# GROQ API RETRY HANDLING
+# ---------------------------------------------------------
 
 def _chat_with_retry(
     client: Groq,
-    *,
+    messages: list,
     model: str,
-    messages: list[dict],
-    max_retries: int = 6,
-    backoff_base: float = 2.0
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    backoff_base: float = 2.0,
+    max_tokens: int = 6000
 ):
     """
-    Send request to Groq.
+    Send a Groq chat completion request.
 
-    Handles:
-    - HTTP 429 rate limits
-    - HTTP 5xx server errors
-    - Temporary connection and timeout errors
+    Retries temporary errors such as:
+    - Rate limits (429)
+    - Server errors (5xx)
+    - Connection errors
+    - Timeout errors
     """
 
     for attempt in range(max_retries + 1):
 
         try:
 
-            return client.chat.completions.create(
+            response = client.chat.completions.create(
                 model=model,
                 messages=messages,
                 temperature=0.1,
-                max_tokens=3500
+                max_tokens=max_tokens
             )
 
-        except Exception as exc:
+            return response
 
-            status = getattr(
-                exc,
+        except Exception as error:
+
+            status_code = getattr(
+                error,
                 "status_code",
                 None
             )
 
-            error_name = type(exc).__name__.lower()
+            error_text = str(error).lower()
 
             retryable = (
-                status == 429
-                or status == 408
-                or (status is not None and status >= 500)
-                or "connection" in error_name
-                or "timeout" in error_name
+                status_code == 429
+                or status_code == 408
+                or (
+                    status_code is not None
+                    and status_code >= 500
+                )
+                or "timeout" in error_text
+                or "connection" in error_text
+                or "temporarily unavailable" in error_text
             )
 
             if not retryable or attempt >= max_retries:
-                raise
 
-            retry_after = None
-
-            response = getattr(
-                exc,
-                "response",
-                None
-            )
-
-            if response is not None:
-
-                headers = getattr(
-                    response,
-                    "headers",
-                    {}
+                logger.exception(
+                    "Groq API request failed permanently."
                 )
 
-                retry_after = headers.get("retry-after")
+                raise
 
-            if retry_after:
+            wait_time = (
+                backoff_base ** attempt
+            ) + random.uniform(0.5, 1.5)
 
-                try:
-                    delay = float(retry_after)
-                except (TypeError, ValueError):
-                    delay = backoff_base * (2 ** attempt)
-
-            else:
-
-                delay = backoff_base * (2 ** attempt)
-
-            delay = min(delay, 90)
-
-            delay += random.uniform(0, 0.5)
-
-            print(
-                f"Groq temporary error. "
-                f"Retry {attempt + 1}/{max_retries} "
-                f"after {delay:.1f} seconds."
+            logger.warning(
+                "Groq request failed. Retrying in %.1f seconds. "
+                "Attempt %s/%s. Error: %s",
+                wait_time,
+                attempt + 1,
+                max_retries,
+                error
             )
 
-            time.sleep(delay)
+            time.sleep(wait_time)
+
+    raise RuntimeError("Groq API request failed after retries.")
 
 
-# ============================================================
-# CACHE UTILITIES
-# ============================================================
+# ---------------------------------------------------------
+# GROQ VISION REQUEST
+# ---------------------------------------------------------
 
-def _cache_file(pdf_hash: str) -> Path:
+def _send_vision_request(
+    client: Groq,
+    model: str,
+    image_base64: str,
+    prompt: str,
+    max_tokens: int,
+    max_retries: int,
+    backoff_base: float
+):
+    """Send a single image analysis request to Groq."""
 
-    return CACHE_DIR / pdf_hash / "index.json"
-
-
-def _page_cache_file(
-    pdf_hash: str,
-    page_number: int
-) -> Path:
-
-    return (
-        CACHE_DIR
-        / pdf_hash
-        / "page_index"
-        / f"page_{page_number:04d}.json"
-    )
-
-
-def _load_cached_page(
-    pdf_hash: str,
-    page_number: int,
-    image_path: Path,
-    vision_model: str
-) -> Optional[dict[str, Any]]:
-    """
-    Load previously processed page information.
-
-    A cached page is reused only when:
-    - Its JSON file exists.
-    - Its rendered image exists.
-    - Its vision model matches the selected model.
-    """
-
-    cache_path = _page_cache_file(
-        pdf_hash,
-        page_number
-    )
-
-    cached = _read_json(cache_path)
-
-    if not cached:
-        return None
-
-    if cached.get("vision_model") != vision_model:
-        return None
-
-    if not image_path.exists():
-        return None
-
-    record = cached.get("record")
-
-    if not isinstance(record, dict):
-        return None
-
-    record["image_path"] = str(image_path)
-
-    return record
-
-
-def _save_cached_page(
-    pdf_hash: str,
-    page_record: dict[str, Any]
-) -> None:
-    """Save each successfully processed page separately."""
-
-    page_number = int(
-        page_record["page_number"]
-    )
-
-    cache_path = _page_cache_file(
-        pdf_hash,
-        page_number
-    )
-
-    _write_json(
-        cache_path,
+    messages = [
         {
-            "vision_model": page_record["vision_model"],
-            "record": page_record
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": prompt
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": (
+                            "data:image/jpeg;base64,"
+                            + image_base64
+                        )
+                    }
+                }
+            ]
         }
+    ]
+
+    response = _chat_with_retry(
+        client=client,
+        messages=messages,
+        model=model,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        max_tokens=max_tokens
     )
 
+    message = response.choices[0].message
 
-# ============================================================
-# PROCESS ONE PDF PAGE
-# ============================================================
+    raw_response = message.content or ""
+
+    finish_reason = response.choices[0].finish_reason
+
+    return raw_response, finish_reason
+
+
+# ---------------------------------------------------------
+# NORMALIZE MODEL OUTPUT
+# ---------------------------------------------------------
+
+def _normalize_analysis(parsed: dict) -> dict:
+    """
+    Ensure all expected fields exist and have correct types.
+    """
+
+    list_fields = [
+        "device_codes",
+        "relay_models",
+        "terminal_blocks",
+        "wire_tags",
+        "power_rails",
+        "contact_states",
+        "illegible_or_uncertain"
+    ]
+
+    for field in list_fields:
+
+        value = parsed.get(field, [])
+
+        if not isinstance(value, list):
+            value = [str(value)] if value else []
+
+        parsed[field] = value
+
+    circuits = parsed.get("circuits", [])
+
+    if not isinstance(circuits, list):
+        circuits = []
+
+    normalized_circuits = []
+
+    for circuit in circuits:
+
+        if not isinstance(circuit, dict):
+            continue
+
+        for field in [
+            "components",
+            "terminals",
+            "uncertainties"
+        ]:
+
+            value = circuit.get(field, [])
+
+            if not isinstance(value, list):
+                value = [str(value)] if value else []
+
+            circuit[field] = value
+
+        circuit.setdefault("name", "")
+        circuit.setdefault("path", "")
+
+        normalized_circuits.append(circuit)
+
+    parsed["circuits"] = normalized_circuits
+
+    string_fields = [
+        "sheet_title",
+        "drawing_number",
+        "bay_or_feeder",
+        "page_summary"
+    ]
+
+    for field in string_fields:
+
+        value = parsed.get(field, "")
+
+        if not isinstance(value, str):
+            value = str(value)
+
+        parsed[field] = value
+
+    return parsed
+
+
+# ---------------------------------------------------------
+# ANALYSE ONE PDF PAGE
+# ---------------------------------------------------------
 
 def _analyze_page(
     client: Groq,
-    page: dict[str, Any],
-    vision_model: str,
-    max_retries: int,
-    backoff_base: float,
-    max_image_edge: int,
-    jpeg_quality: int
+    image_path: str,
+    page_number: int,
+    model: str,
+    pdf_sha256: str,
+    pdf_name: str,
+    max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    backoff_base: float = 2.0
 ) -> dict[str, Any]:
-    """Send one rendered page to the Groq vision model."""
+    """
+    Analyse one rendered schematic page.
 
-    image_path = Path(page["image_path"])
+    First attempts the detailed prompt.
+    If JSON parsing fails, retries with a shorter prompt.
+    """
 
-    image_url = _image_to_jpeg_data_url(
-        image_path,
-        max_edge=max_image_edge,
-        quality=jpeg_quality
+    logger.info(
+        "Analysing PDF page %s",
+        page_number
     )
 
-    response = _chat_with_retry(
-        client,
-        model=vision_model,
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": VISION_PROMPT
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": image_url
-                        }
-                    }
-                ]
-            }
-        ],
-        max_retries=max_retries,
-        backoff_base=backoff_base
+    image_base64 = prepare_image(
+        image_path=image_path,
+        max_image_edge=max_image_edge,
+        jpeg_quality=jpeg_quality
     )
 
-    raw_response = (
-        response.choices[0].message.content or ""
-    )
+    last_error = None
+    parsed = None
+    finish_reason = None
 
-    parsed = _extract_json(raw_response)
+    # -----------------------------------------------------
+    # Attempt 1: detailed prompt
+    # -----------------------------------------------------
+
+    try:
+
+        raw_response, finish_reason = _send_vision_request(
+            client=client,
+            model=model,
+            image_base64=image_base64,
+            prompt=VISION_PROMPT,
+            max_tokens=6000,
+            max_retries=max_retries,
+            backoff_base=backoff_base
+        )
+
+        parsed = _extract_json(raw_response)
+
+    except (ValueError, json.JSONDecodeError) as error:
+
+        last_error = error
+
+        logger.warning(
+            "Detailed response for page %s was invalid JSON. "
+            "Finish reason: %s. Retrying with compact prompt.",
+            page_number,
+            finish_reason
+        )
+
+    # -----------------------------------------------------
+    # Attempt 2: compact prompt
+    # -----------------------------------------------------
+
+    if parsed is None:
+
+        try:
+
+            raw_response, finish_reason = _send_vision_request(
+                client=client,
+                model=model,
+                image_base64=image_base64,
+                prompt=COMPACT_VISION_PROMPT,
+                max_tokens=4000,
+                max_retries=max_retries,
+                backoff_base=backoff_base
+            )
+
+            parsed = _extract_json(raw_response)
+
+        except (ValueError, json.JSONDecodeError) as error:
+
+            last_error = error
+
+            logger.error(
+                "Compact response for page %s was also invalid. "
+                "Finish reason: %s",
+                page_number,
+                finish_reason
+            )
+
+    if parsed is None:
+
+        raise ValueError(
+            f"Unable to obtain valid JSON for PDF page "
+            f"{page_number}. "
+            f"Last error: {last_error}. "
+            f"Finish reason: {finish_reason}"
+        )
+
+    parsed = _normalize_analysis(parsed)
+
+    # -----------------------------------------------------
+    # Construct page record
+    # -----------------------------------------------------
 
     record = {
-        **page,
-
-        "sheet_title": parsed.get(
-            "sheet_title",
-            "Not legible"
-        ),
-
-        "drawing_number": parsed.get(
-            "drawing_number",
-            "Not legible"
-        ),
-
-        "bay_or_feeder": parsed.get(
-            "bay_or_feeder",
-            "Not specified"
-        ),
-
-        "description": parsed,
-
-        "vision_model": vision_model
+        "page_number": page_number,
+        "pdf_name": pdf_name,
+        "pdf_sha256": pdf_sha256,
+        "sheet_title": parsed["sheet_title"],
+        "drawing_number": parsed["drawing_number"],
+        "bay_or_feeder": parsed["bay_or_feeder"],
+        "device_codes": parsed["device_codes"],
+        "relay_models": parsed["relay_models"],
+        "terminal_blocks": parsed["terminal_blocks"],
+        "wire_tags": parsed["wire_tags"],
+        "power_rails": parsed["power_rails"],
+        "contact_states": parsed["contact_states"],
+        "circuits": parsed["circuits"],
+        "page_summary": parsed["page_summary"],
+        "illegible_or_uncertain": parsed["illegible_or_uncertain"],
+        "image_path": str(image_path),
+        "vision_model": model,
+        "finish_reason": finish_reason,
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
+
+    logger.info(
+        "Successfully analysed page %s: %s",
+        page_number,
+        record["sheet_title"]
+    )
 
     return record
 
 
-# ============================================================
+# ---------------------------------------------------------
+# PROGRESS CALLBACK
+# ---------------------------------------------------------
+
+def _report_progress(
+    callback,
+    completed: int,
+    total: int,
+    message: str
+) -> None:
+    """
+    Report progress if a callback was supplied.
+
+    Supports callbacks accepting:
+    callback(completed, total, message)
+    or callback(completed, total)
+    or callback(completed)
+    """
+
+    if callback is None:
+        return
+
+    try:
+        callback(completed, total, message)
+
+    except TypeError:
+
+        try:
+            callback(completed, total)
+
+        except TypeError:
+            callback(completed)
+
+
+# ---------------------------------------------------------
 # MAIN PDF INGESTION FUNCTION
-# ============================================================
+# ---------------------------------------------------------
 
 def ingest_pdf(
     pdf_bytes: bytes,
     api_key: str,
     vision_model: str,
-
     progress_callback=None,
-
-    request_delay: float = 2.0,
-    max_retries: int = 6,
+    request_delay: float = DEFAULT_REQUEST_DELAY,
+    max_retries: int = DEFAULT_MAX_RETRIES,
     backoff_base: float = 2.0,
-
     dpi: int = DEFAULT_DPI,
     max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
-
     max_pages: int = MAX_PAGES,
     pdf_name: str = "uploaded_schematic.pdf"
 ) -> dict[str, Any]:
     """
-    Render and vision-index a PDF.
+    Main PDF ingestion function.
 
-    Features:
-    - Supports up to 300 pages by default.
-    - Sequential Groq vision requests.
-    - Exponential backoff for temporary failures.
-    - Per-page caching.
-    - Resumes previously completed pages.
-    - SHA-256 based PDF identification.
-    - Streamlit progress callback support.
+    Processes up to max_pages pages.
 
-    Compatible with the original app.py and the revised app.py
-    that passes pdf_name and max_pages.
+    Each successfully analysed page is cached immediately.
+    If processing stops due to an error, completed pages remain
+    available for reuse on the next run.
+
+    Returns:
+        {
+            "pdf_sha256": "...",
+            "pdf_name": "...",
+            "total_pdf_pages": 350,
+            "page_count": 300,
+            "pages": [...],
+            "vision_model": "...",
+            "max_pages": 300,
+            "created_at": "..."
+        }
     """
 
     if not pdf_bytes:
@@ -644,260 +922,315 @@ def ingest_pdf(
         raise ValueError("Groq API key is missing.")
 
     if not vision_model:
-        raise ValueError("Groq vision model is not specified.")
+        raise ValueError("Vision model name is missing.")
 
     if max_pages < 1:
         raise ValueError("max_pages must be at least 1.")
 
-    max_pages = min(
-        int(max_pages),
-        MAX_PAGES
-    )
+    # -----------------------------------------------------
+    # PDF identity and cache folders
+    # -----------------------------------------------------
 
-    # --------------------------------------------------------
-    # 1. IDENTIFY PDF
-    # --------------------------------------------------------
+    pdf_sha256 = calculate_sha256(pdf_bytes)
 
-    digest = file_sha256(pdf_bytes)
+    cache_folder = get_cache_folder(pdf_sha256)
 
-    pdf_dir = CACHE_DIR / digest
+    page_cache_folder = get_page_cache_folder(pdf_sha256)
 
-    image_dir = pdf_dir / "pages"
+    image_folder = cache_folder / "page_images"
+    image_folder.mkdir(parents=True, exist_ok=True)
 
-    image_dir.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    full_cache_file = cache_folder / "index.json"
 
-    # --------------------------------------------------------
-    # 2. CHECK PDF PAGE COUNT
-    # --------------------------------------------------------
-
-    document = fitz.open(
-        stream=pdf_bytes,
-        filetype="pdf"
-    )
+    # -----------------------------------------------------
+    # Read PDF information
+    # -----------------------------------------------------
 
     try:
 
-        total_pdf_pages = len(document)
+        pdf_document = fitz.open(
+            stream=pdf_bytes,
+            filetype="pdf"
+        )
 
-    finally:
+        total_pdf_pages = len(pdf_document)
 
-        document.close()
+        pdf_document.close()
 
-    if total_pdf_pages == 0:
-        raise ValueError("The uploaded PDF contains no pages.")
+    except Exception as error:
+
+        raise RuntimeError(
+            f"Unable to open uploaded PDF: {error}"
+        ) from error
 
     pages_to_process = min(
         total_pdf_pages,
         max_pages
     )
 
-    # --------------------------------------------------------
-    # 3. CHECK FULL INDEX CACHE
-    # --------------------------------------------------------
+    logger.info(
+        "Starting ingestion: %s pages available; "
+        "%s pages selected.",
+        total_pdf_pages,
+        pages_to_process
+    )
 
-    full_cache = _cache_file(digest)
+    # -----------------------------------------------------
+    # Check complete cache
+    # -----------------------------------------------------
 
-    if full_cache.exists():
+    existing_full_cache = safe_json_load(full_cache_file)
 
-        cached_index = _read_json(full_cache)
+    if existing_full_cache:
 
-        if cached_index:
+        cached_pages = existing_full_cache.get("pages", [])
 
-            cached_pages = cached_index.get(
-                "pages",
-                []
+        cache_is_valid = (
+            existing_full_cache.get("vision_model") == vision_model
+            and existing_full_cache.get("page_count") == pages_to_process
+            and len(cached_pages) == pages_to_process
+            and all(
+                Path(page.get("image_path", "")).exists()
+                for page in cached_pages
             )
-
-            cache_is_complete = (
-                len(cached_pages) == pages_to_process
-                and all(
-                    Path(p["image_path"]).exists()
-                    for p in cached_pages
-                )
-                and all(
-                    p.get("vision_model") == vision_model
-                    for p in cached_pages
-                )
-            )
-
-            if cache_is_complete:
-
-                _report_progress(
-                    progress_callback,
-                    1.0,
-                    f"Loaded cached index: {pages_to_process} pages."
-                )
-
-                return cached_index
-
-    # --------------------------------------------------------
-    # 4. RENDER PDF PAGES
-    # --------------------------------------------------------
-
-    _report_progress(
-        progress_callback,
-        0.01,
-        f"Rendering {pages_to_process} PDF pages..."
-    )
-
-    pages = render_pdf(
-        pdf_bytes=pdf_bytes,
-        output_dir=image_dir,
-        dpi=dpi,
-        max_pages=pages_to_process
-    )
-
-    if not pages:
-        raise ValueError("No PDF pages could be rendered.")
-
-    # --------------------------------------------------------
-    # 5. INITIALIZE GROQ
-    # --------------------------------------------------------
-
-    client = Groq(
-        api_key=api_key
-    )
-
-    indexed_pages = []
-
-    total_pages = len(pages)
-
-    # --------------------------------------------------------
-    # 6. PROCESS PAGES SEQUENTIALLY
-    # --------------------------------------------------------
-
-    for index, page in enumerate(pages):
-
-        page_number = page["page_number"]
-
-        image_path = Path(
-            page["image_path"]
         )
 
-        # -----------------------------------------------
-        # Check whether this page is already indexed.
-        # -----------------------------------------------
+        if cache_is_valid:
 
-        cached_record = _load_cached_page(
-            pdf_hash=digest,
-            page_number=page_number,
-            image_path=image_path,
-            vision_model=vision_model
-        )
-
-        if cached_record:
-
-            record = cached_record
-
-            status_message = (
-                f"Page {page_number}/{total_pages}: "
-                f"Loaded from cache."
+            logger.info(
+                "Complete PDF analysis found in cache. Reusing it."
             )
 
-        else:
+            return existing_full_cache
 
-            status_message = (
-                f"Analyzing page {page_number}/{total_pages} "
-                f"using Groq Vision..."
+    # -----------------------------------------------------
+    # Create Groq client
+    # -----------------------------------------------------
+
+    client = Groq(api_key=api_key)
+
+    processed_pages = []
+
+    # -----------------------------------------------------
+    # Process pages one by one
+    # -----------------------------------------------------
+
+    for page_number in range(1, pages_to_process + 1):
+
+        page_cache_file = (
+            page_cache_folder
+            / f"page_{page_number:04d}.json"
+        )
+
+        image_path = (
+            image_folder
+            / f"page_{page_number:04d}.jpg"
+        )
+
+        # -------------------------------------------------
+        # Reuse cached page if valid
+        # -------------------------------------------------
+
+        cached_record = safe_json_load(page_cache_file)
+
+        if (
+            cached_record
+            and cached_record.get("vision_model") == vision_model
+            and Path(cached_record.get("image_path", "")).exists()
+        ):
+
+            logger.info(
+                "Page %s already analysed. Reusing cache.",
+                page_number
+            )
+
+            processed_pages.append(cached_record)
+
+            _report_progress(
+                progress_callback,
+                page_number,
+                pages_to_process,
+                f"Reused cached page {page_number}"
+            )
+
+            continue
+
+        # -------------------------------------------------
+        # Render page if image is not already available
+        # -------------------------------------------------
+
+        if not image_path.exists():
+
+            try:
+
+                with fitz.open(
+                    stream=pdf_bytes,
+                    filetype="pdf"
+                ) as pdf_document:
+
+                    page = pdf_document.load_page(
+                        page_number - 1
+                    )
+
+                    zoom = dpi / 72.0
+
+                    pixmap = page.get_pixmap(
+                        matrix=fitz.Matrix(zoom, zoom),
+                        alpha=False
+                    )
+
+                    image = Image.frombytes(
+                        "RGB",
+                        [pixmap.width, pixmap.height],
+                        pixmap.samples
+                    )
+
+                    image.save(
+                        image_path,
+                        format="JPEG",
+                        quality=jpeg_quality,
+                        optimize=True
+                    )
+
+            except Exception as error:
+
+                logger.exception(
+                    "Unable to render page %s",
+                    page_number
+                )
+
+                raise RuntimeError(
+                    f"Failed to render PDF page {page_number}: {error}"
+                ) from error
+
+        # -------------------------------------------------
+        # Analyse page
+        # -------------------------------------------------
+
+        try:
+
+            record = _analyze_page(
+                client=client,
+                image_path=str(image_path),
+                page_number=page_number,
+                model=vision_model,
+                pdf_sha256=pdf_sha256,
+                pdf_name=pdf_name,
+                max_image_edge=max_image_edge,
+                jpeg_quality=jpeg_quality,
+                max_retries=max_retries,
+                backoff_base=backoff_base
+            )
+
+            # Save immediately after successful analysis.
+            safe_json_save(
+                page_cache_file,
+                record
+            )
+
+            processed_pages.append(record)
+
+            logger.info(
+                "Page %s of %s completed.",
+                page_number,
+                pages_to_process
             )
 
             _report_progress(
                 progress_callback,
-                index / total_pages,
-                status_message
+                page_number,
+                pages_to_process,
+                f"Analysed page {page_number} of {pages_to_process}"
             )
 
-            # -------------------------------------------
-            # Analyze the current page.
-            # -------------------------------------------
+        except Exception as error:
 
-            record = _analyze_page(
-                client=client,
-                page=page,
-                vision_model=vision_model,
-                max_retries=max_retries,
-                backoff_base=backoff_base,
-                max_image_edge=max_image_edge,
-                jpeg_quality=jpeg_quality
+            logger.exception(
+                "Analysis failed on page %s.",
+                page_number
             )
 
-            # -------------------------------------------
-            # Save completed page immediately.
-            # -------------------------------------------
+            # Do not delete previous successful page caches.
+            raise RuntimeError(
+                f"PDF analysis stopped at page {page_number}. "
+                f"Previously completed pages have been saved and "
+                f"will be reused when you run ingestion again. "
+                f"Error: {error}"
+            ) from error
 
-            _save_cached_page(
-                pdf_hash=digest,
-                page_record=record
-            )
+        # -------------------------------------------------
+        # Respect API request delay
+        # -------------------------------------------------
 
-            # -------------------------------------------
-            # Delay between actual API requests.
-            # -------------------------------------------
+        if page_number < pages_to_process and request_delay > 0:
 
-            if (
-                request_delay > 0
-                and index < total_pages - 1
-            ):
+            time.sleep(request_delay)
 
-                time.sleep(request_delay)
+    # -----------------------------------------------------
+    # Build final index
+    # -----------------------------------------------------
 
-        indexed_pages.append(record)
-
-        # -----------------------------------------------
-        # Update progress.
-        # -----------------------------------------------
-
-        progress = (index + 1) / total_pages
-
-        _report_progress(
-            progress_callback,
-            progress,
-            (
-                f"Completed page {page_number} "
-                f"of {total_pages}."
-            )
-        )
-
-    # --------------------------------------------------------
-    # 7. BUILD FINAL INDEX
-    # --------------------------------------------------------
-
-    result = {
-        "pdf_sha256": digest,
-
+    index_data = {
+        "pdf_sha256": pdf_sha256,
         "pdf_name": pdf_name,
-
         "total_pdf_pages": total_pdf_pages,
-
-        "page_count": len(indexed_pages),
-
-        "pages": indexed_pages,
-
+        "page_count": len(processed_pages),
+        "pages": processed_pages,
         "vision_model": vision_model,
-
         "max_pages": max_pages,
-
-        "created_at": time.strftime(
-            "%Y-%m-%dT%H:%M:%S"
-        )
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
 
-    # --------------------------------------------------------
-    # 8. SAVE FINAL INDEX
-    # --------------------------------------------------------
-
-    _write_json(
-        full_cache,
-        result
+    # Save complete index.
+    safe_json_save(
+        full_cache_file,
+        index_data
     )
 
-    _report_progress(
-        progress_callback,
-        1.0,
-        f"Completed indexing {len(indexed_pages)} pages."
+    logger.info(
+        "PDF ingestion completed successfully. "
+        "%s pages analysed.",
+        len(processed_pages)
     )
 
-    return result
+    return index_data
+
+
+# ---------------------------------------------------------
+# OPTIONAL CACHE MANAGEMENT
+# ---------------------------------------------------------
+
+def clear_pdf_cache(pdf_sha256: str) -> bool:
+    """
+    Delete cached data for one PDF.
+
+    Returns True if cache existed and was removed.
+    """
+
+    import shutil
+
+    folder = CACHE_DIR / pdf_sha256
+
+    if not folder.exists():
+        return False
+
+    shutil.rmtree(folder)
+
+    logger.info(
+        "Cache deleted for PDF %s",
+        pdf_sha256
+    )
+
+    return True
+
+
+def get_cached_index(pdf_sha256: str) -> Optional[dict]:
+    """Retrieve a previously saved complete PDF index."""
+
+    cache_file = (
+        CACHE_DIR
+        / pdf_sha256
+        / "index.json"
+    )
+
+    return safe_json_load(cache_file)
